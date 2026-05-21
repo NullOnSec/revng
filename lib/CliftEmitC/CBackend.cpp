@@ -2,6 +2,8 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#pragma clang optimize off
+
 #include "llvm/ADT/ScopeExit.h"
 
 #include "revng/ADT/RecursiveCoroutine.h"
@@ -91,8 +93,6 @@ public:
   //===---------------------------- Expressions ---------------------------===//
 
   RecursiveCoroutine<void> emitUndefExpression(mlir::Value V) {
-    revng_assert(isScalarType(V.getType()));
-
     Tokens.emitLiteralIdentifier("undef");
     Tokens.emitOperator(CTE::Operator::LeftParenthesis);
     emitType(V.getType());

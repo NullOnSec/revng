@@ -2,6 +2,7 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Progress.h"
 
 #include "revng/Model/Importer/DebugInfo/DwarfImporter.h"
@@ -282,6 +283,13 @@ void DwarfToModelConverter::createType(const DWARFDie &Die) {
 
     if (Size == 0) {
       reportIgnoredDie(Die, "Invalid size for primitive type");
+      createInvalidPrimitivePlaceholder(Die);
+      return;
+    }
+
+    // WIP: OK?
+    if (Size > 8) {
+      reportIgnoredDie(Die, "Ignoring primitives larger than 8");
       createInvalidPrimitivePlaceholder(Die);
       return;
     }
