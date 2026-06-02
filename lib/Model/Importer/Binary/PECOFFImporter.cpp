@@ -79,13 +79,15 @@ private:
   /// Parse dynamic symbols from the file.
   void parseImportedSymbols();
   using ImportedSymbolRange = iterator_range<imported_symbol_iterator>;
-  void recordImportedFunctions(ImportedSymbolRange Range,
+  void recordImportedFunctions(StringRef LibraryName,
+                               ImportedSymbolRange Range,
                                uint32_t ImportAddressTableEntry);
   /// Parse delay dynamic symbols from the file.
   void parseDelayImportedSymbols();
 
   using DelayDirectoryRef = const DelayImportDirectoryEntryRef;
-  void recordDelayImportedFunctions(DelayDirectoryRef &I,
+  void recordDelayImportedFunctions(StringRef LibraryName,
+                                    DelayDirectoryRef &I,
                                     ImportedSymbolRange Range);
 };
 
@@ -105,9 +107,9 @@ Error PECOFFImporter::parseSectionsHeaders() {
   const object::pe32_header *PE32Header = TheBinary.ObjectFile.getPE32Header();
 
   // Identify ImageBase
+  uint64_t ImageBaseValue = 0;
   if (PE32Header) {
-    // TODO: ImageBase should aligned to 4kb pages, should we check that?
-    ImageBase = fromGeneric(PE32Header->ImageBase);
+    ImageBaseValue = PE32Header->ImageBase;
   } else {
     const pe32plus_header *PE32PlusHeader = TheBinary.ObjectFile
                                               .getPE32PlusHeader();
@@ -115,8 +117,18 @@ Error PECOFFImporter::parseSectionsHeaders() {
       return revng::createError("Invalid PE Header");
 
     // PE32+ Header
-    ImageBase = fromGeneric(PE32PlusHeader->ImageBase);
+    ImageBaseValue = PE32PlusHeader->ImageBase;
   }
+
+  // The PE specification requires ImageBase to be a multiple of 64 KiB. A
+  // violation typically signals a malformed or tampered header; we still
+  // import the image but record the anomaly.
+  if (ImageBaseValue % 0x10000 != 0)
+    revng_log(Log,
+              "ImageBase " << ImageBaseValue
+                           << " is not 64 KiB aligned (malformed header?)");
+
+  ImageBase = fromGeneric(ImageBaseValue);
 
   // Read sections
   for (const SectionRef &SecRef : TheBinary.ObjectFile.sections()) {
@@ -334,47 +346,57 @@ void PECOFFImporter::parseTLSCallbacks() {
   }
 }
 
-void PECOFFImporter::recordImportedFunctions(ImportedSymbolRange Range,
+void PECOFFImporter::recordImportedFunctions(StringRef LibraryName,
+                                             ImportedSymbolRange Range,
                                              uint32_t ImportAddressTableEntry) {
+  uint64_t PointerSize = getPointerSize(Model->Architecture());
 
-  // Index of entries within import table.
+  // Index of the entry within the import address table. It must advance once
+  // per table slot, including for entries we skip, otherwise the relocation
+  // addresses computed for later imports would be off by the number skipped.
   uint32_t Index = 0;
   for (const ImportedSymbolRef &I : Range) {
+    uint32_t SlotIndex = Index++;
+
     StringRef Sym;
     if (Error E = I.getSymbolName(Sym)) {
       revng_log(Log, "Found an imported symbol without a name.");
+      consumeError(std::move(E));
       continue;
     }
 
-    // TODO: We may face some old linkers that use ordinal bits only
-    // so consider this info then.
     uint16_t Ordinal;
     if (Error E = I.getOrdinal(Ordinal)) {
       revng_log(Log, "Found an imported symbol without an ordinal.");
+      consumeError(std::move(E));
       continue;
     }
 
-    // Dynamic functions must have a name, so skip those without it.
-    // TODO: handle imports by ordinal
-    if (Sym.empty() or Model->ImportedDynamicFunctions().contains(Sym.str()))
+    // An empty name means the function is imported by ordinal only. Synthesize
+    // a name that is unique per (library, ordinal) so the import is recorded
+    // rather than dropped.
+    std::string SymbolName = Sym.empty() ?
+                               (LibraryName.str() + "_Ordinal_"
+                                + std::to_string(Ordinal)) :
+                               Sym.str();
+
+    if (Model->ImportedDynamicFunctions().contains(SymbolName))
       continue;
 
     // NOTE: This address will occur in the .text section as a target of a jump.
     // Once we have the address of the entry within .idata, we can access
     // the information about symbol.
-    uint64_t PointerSize = getPointerSize(Model->Architecture());
     MetaAddress AddressOfImportEntry = ImageBase + u64(ImportAddressTableEntry)
-                                       + u64(Index * PointerSize);
+                                       + u64(SlotIndex * PointerSize);
 
     // Lets make a Relocation.
     using namespace model::RelocationType;
     auto RelocationType = formCOFFRelocation(Model->Architecture());
     model::Relocation NewRelocation(AddressOfImportEntry, RelocationType);
 
-    auto It = Model->ImportedDynamicFunctions().insert(Sym.str()).first;
+    auto It = Model->ImportedDynamicFunctions().insert(SymbolName).first;
     revng_assert(NewRelocation.verify(true));
     It->Relocations().insert(NewRelocation);
-    ++Index;
   }
 }
 
@@ -420,15 +442,19 @@ void PECOFFImporter::parseImportedSymbols() {
     // The import lookup table can be missing with certain older linkers, so
     // fall back to the import address table in that case.
     if (HasImportLookupTableEntry) {
-      recordImportedFunctions(I.lookup_table_symbols(),
+      recordImportedFunctions(Name,
+                              I.lookup_table_symbols(),
                               ImportAddressTableEntry);
     } else {
-      recordImportedFunctions(I.imported_symbols(), ImportAddressTableEntry);
+      recordImportedFunctions(Name,
+                              I.imported_symbols(),
+                              ImportAddressTableEntry);
     }
   }
 }
 
-void PECOFFImporter::recordDelayImportedFunctions(DelayDirectoryRef &I,
+void PECOFFImporter::recordDelayImportedFunctions(StringRef LibraryName,
+                                                  DelayDirectoryRef &I,
                                                   ImportedSymbolRange Range) {
   // Index of entries within import table.
   uint32_t Index = 0;
@@ -436,26 +462,33 @@ void PECOFFImporter::recordDelayImportedFunctions(DelayDirectoryRef &I,
     StringRef Sym;
     if (Error E = S.getSymbolName(Sym)) {
       revng_log(Log, "Found a delay imported symbol without a name.");
+      consumeError(std::move(E));
       continue;
     }
 
-    // TODO: We may face some old linkers that use ordinal bits only
-    // so consider this info then.
     uint16_t Ordinal;
     if (Error E = S.getOrdinal(Ordinal)) {
       revng_log(Log, "Found a delay imported symbol without an ordinal.");
+      consumeError(std::move(E));
       continue;
     }
 
     uint64_t Addr;
     if (Error E = I.getImportAddress(Index++, Addr)) {
       revng_log(Log, "Found a delay imported symbol without an address.");
+      consumeError(std::move(E));
       continue;
     }
 
-    // Dynamic functions must have a name, so skip those without it.
-    // TODO: handle imports by ordinal
-    if (Sym.empty() or Model->ImportedDynamicFunctions().contains(Sym.str()))
+    // An empty name means the function is imported by ordinal only. Synthesize
+    // a name that is unique per (library, ordinal) so the import is recorded
+    // rather than dropped.
+    std::string SymbolName = Sym.empty() ?
+                               (LibraryName.str() + "_Ordinal_"
+                                + std::to_string(Ordinal)) :
+                               Sym.str();
+
+    if (Model->ImportedDynamicFunctions().contains(SymbolName))
       continue;
 
     MetaAddress AddressOfDelayImportEntry = ImageBase + u64(Addr);
@@ -464,7 +497,7 @@ void PECOFFImporter::recordDelayImportedFunctions(DelayDirectoryRef &I,
     using namespace model::RelocationType;
     auto RelocationType = formCOFFRelocation(Model->Architecture());
     model::Relocation NewRelocation(AddressOfDelayImportEntry, RelocationType);
-    auto NewIt = Model->ImportedDynamicFunctions().insert(Sym.str()).first;
+    auto NewIt = Model->ImportedDynamicFunctions().insert(SymbolName).first;
     revng_assert(NewRelocation.verify(true));
     NewIt->Relocations().insert(NewRelocation);
   }
@@ -487,7 +520,7 @@ void PECOFFImporter::parseDelayImportedSymbols() {
     if (not Model->ImportedLibraries().insert(Name.str()).second)
       continue;
 
-    recordDelayImportedFunctions(I, I.imported_symbols());
+    recordDelayImportedFunctions(Name, I, I.imported_symbols());
   }
 }
 
