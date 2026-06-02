@@ -58,6 +58,15 @@ private:
   /// Parse static symbols from the file.
   void parseSymbols();
 
+  /// Parse the PE export directory.
+  ///
+  /// Each exported symbol that resolves to local code becomes a (named)
+  /// \c model::Function whose \c ExportedNames records the export name. Exports
+  /// by ordinal only (no name) get a synthesized \c Ordinal_N name; forwarder
+  /// exports (which alias a symbol in another DLL and carry no local code) and
+  /// data exports (whose RVA is outside any executable segment) are skipped.
+  void parseExportedSymbols();
+
   /// Parse dynamic symbols from the file.
   void parseImportedSymbols();
   using ImportedSymbolRange = iterator_range<imported_symbol_iterator>;
@@ -195,6 +204,74 @@ void PECOFFImporter::parseSymbols() {
 
     if (auto *Function = registerFunctionEntry(Address))
       Function->Name() = *MaybeName;
+  }
+}
+
+void PECOFFImporter::parseExportedSymbols() {
+  for (const ExportDirectoryEntryRef &Export :
+       TheBinary.ObjectFile.export_directories()) {
+    // An export must have an ordinal; the name is optional (export by ordinal).
+    uint32_t Ordinal = 0;
+    if (Error E = Export.getOrdinal(Ordinal)) {
+      revng_log(Log, "Found an export without an ordinal: " << E);
+      consumeError(std::move(E));
+      continue;
+    }
+
+    StringRef Name;
+    bool HasName = true;
+    if (Error E = Export.getSymbolName(Name)) {
+      // Not fatal: this is an export by ordinal only.
+      consumeError(std::move(E));
+      HasName = false;
+    }
+
+    // Forwarder exports (e.g., "NTDLL.RtlAllocateHeap") have no local code: the
+    // export RVA points inside the export directory at a "DLL.symbol" string.
+    // We don't model the alias here, so record nothing and move on.
+    bool IsForwarder = false;
+    if (Error E = Export.isForwarder(IsForwarder)) {
+      consumeError(std::move(E));
+    } else if (IsForwarder) {
+      StringRef ForwardedTo;
+      if (Error E = Export.getForwardTo(ForwardedTo)) {
+        consumeError(std::move(E));
+        revng_log(Log, "Skipping forwarder export with ordinal " << Ordinal);
+      } else {
+        revng_log(Log,
+                  "Skipping forwarder export "
+                    << (HasName ? Name : StringRef("<by-ordinal>")) << " -> "
+                    << ForwardedTo);
+      }
+      continue;
+    }
+
+    uint32_t ExportRVA = 0;
+    if (Error E = Export.getExportRVA(ExportRVA)) {
+      revng_log(Log, "Found an export without an RVA: " << E);
+      consumeError(std::move(E));
+      continue;
+    }
+
+    // Exports by ordinal only get a stable synthesized name.
+    std::string ExportName = (HasName and not Name.empty()) ?
+                               Name.str() :
+                               ("Ordinal_" + std::to_string(Ordinal));
+
+    MetaAddress Address = toPC(ImageBase + u64(ExportRVA));
+
+    // registerFunctionEntry rejects addresses outside an executable segment, so
+    // data exports are naturally filtered out and reported below.
+    if (auto *Function = registerFunctionEntry(Address)) {
+      if (Function->Name().empty())
+        Function->Name() = ExportName;
+      Function->ExportedNames().insert(ExportName);
+    } else {
+      revng_log(Log,
+                "Export " << ExportName << " at " << Address.toString()
+                          << " is not in an executable segment, skipping "
+                             "(data export?)");
+    }
   }
 }
 
@@ -361,6 +438,9 @@ Error PECOFFImporter::import(const ImporterOptions &Options) {
 
   // Parse the symbol table.
   parseSymbols();
+
+  // Parse the export directory (functions this image makes available).
+  parseExportedSymbols();
 
   // Parse dynamic symbol table.
   parseImportedSymbols();
