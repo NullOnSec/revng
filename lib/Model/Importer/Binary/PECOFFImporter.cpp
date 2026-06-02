@@ -4,6 +4,7 @@
 
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -66,6 +67,14 @@ private:
   /// exports (which alias a symbol in another DLL and carry no local code) and
   /// data exports (whose RVA is outside any executable segment) are skipped.
   void parseExportedSymbols();
+
+  /// Parse the TLS directory's callback table.
+  ///
+  /// TLS callbacks run before the image entry point, so protectors frequently
+  /// hide initialization (and anti-analysis) logic in them. Each callback in
+  /// the null-terminated \c AddressOfCallBacks array is registered as a named
+  /// \c model::Function so it becomes a root for CFG recovery.
+  void parseTLSCallbacks();
 
   /// Parse dynamic symbols from the file.
   void parseImportedSymbols();
@@ -275,6 +284,56 @@ void PECOFFImporter::parseExportedSymbols() {
   }
 }
 
+void PECOFFImporter::parseTLSCallbacks() {
+  // The TLS directory differs only in pointer width between PE32 and PE32+.
+  uint64_t CallbacksVA = 0;
+  if (const auto *TLS = TheBinary.ObjectFile.getTLSDirectory64())
+    CallbacksVA = TLS->AddressOfCallBacks;
+  else if (const auto *TLS = TheBinary.ObjectFile.getTLSDirectory32())
+    CallbacksVA = TLS->AddressOfCallBacks;
+  else
+    return; // No TLS directory.
+
+  if (CallbacksVA == 0)
+    return; // TLS directory present but no callback table.
+
+  // AddressOfCallBacks is an absolute VA; turn it into an RVA to read it.
+  uint64_t ImageBaseRaw = TheBinary.ObjectFile.getImageBase();
+  if (CallbacksVA <= ImageBaseRaw) {
+    revng_log(Log, "TLS AddressOfCallBacks below ImageBase, skipping.");
+    return;
+  }
+
+  uint64_t PointerSize = getPointerSize(Model->Architecture());
+  uint32_t CallbacksRVA = CallbacksVA - ImageBaseRaw;
+
+  // The table is a null-terminated array of callback VAs. Read one entry at a
+  // time so getRvaAndSizeAsBytes bounds-checks each access against a section.
+  for (uint32_t Index = 0;; ++Index) {
+    ArrayRef<uint8_t> Bytes;
+    uint32_t EntryRVA = CallbacksRVA + Index * PointerSize;
+    if (Error E = TheBinary.ObjectFile.getRvaAndSizeAsBytes(EntryRVA,
+                                                            PointerSize,
+                                                            Bytes)) {
+      revng_log(Log, "TLS callback table is not null-terminated: " << E);
+      consumeError(std::move(E));
+      break;
+    }
+
+    uint64_t CallbackVA = (PointerSize == 8) ?
+                            support::endian::read64le(Bytes.data()) :
+                            support::endian::read32le(Bytes.data());
+    if (CallbackVA == 0)
+      break; // Null terminator.
+
+    MetaAddress Callback = toPC(fromGeneric(CallbackVA));
+    if (auto *Function = registerFunctionEntry(Callback)) {
+      if (Function->Name().empty())
+        Function->Name() = "tls_callback_" + std::to_string(Index);
+    }
+  }
+}
+
 void PECOFFImporter::recordImportedFunctions(ImportedSymbolRange Range,
                                              uint32_t ImportAddressTableEntry) {
 
@@ -441,6 +500,9 @@ Error PECOFFImporter::import(const ImporterOptions &Options) {
 
   // Parse the export directory (functions this image makes available).
   parseExportedSymbols();
+
+  // Parse TLS callbacks (code that runs before the entry point).
+  parseTLSCallbacks();
 
   // Parse dynamic symbol table.
   parseImportedSymbols();
