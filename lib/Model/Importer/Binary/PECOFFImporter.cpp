@@ -2,6 +2,8 @@
 // This file is distributed under the MIT License. See LICENSE.md for details.
 //
 
+#include <cstddef>
+
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Endian.h"
@@ -83,6 +85,14 @@ private:
   /// source of function entries on stripped binaries, where the symbol table
   /// is empty. Entries that don't fall in an executable segment are ignored.
   void parseExceptionFunctions();
+
+  /// Register Control Flow Guard valid call targets from the load config.
+  ///
+  /// A CFG-enabled image carries a GuardCFFunctionTable enumerating every
+  /// address that may be the target of a guarded indirect call. These are
+  /// precisely the indirect targets static analysis struggles with, so each is
+  /// registered as a function entry to seed control-flow recovery.
+  void parseGuardCFTargets();
 
   /// Parse dynamic symbols from the file.
   void parseImportedSymbols();
@@ -393,6 +403,70 @@ void PECOFFImporter::parseExceptionFunctions() {
   }
 }
 
+void PECOFFImporter::parseGuardCFTargets() {
+  uint64_t TableVA = 0;
+  uint64_t Count = 0;
+  uint32_t GuardFlags = 0;
+
+  // getLoadConfig{32,64} assert on the image bitness, so pick by PE class. The
+  // Size field tells us how much of the (versioned) structure is present; the
+  // guard fields only exist in load configs large enough to include them.
+  if (TheBinary.ObjectFile.getPE32PlusHeader() != nullptr) {
+    const auto *LC = TheBinary.ObjectFile.getLoadConfig64();
+    if (LC == nullptr
+        or LC->Size <= offsetof(object::coff_load_configuration64, GuardFlags))
+      return;
+    TableVA = LC->GuardCFFunctionTable;
+    Count = LC->GuardCFFunctionCount;
+    GuardFlags = LC->GuardFlags;
+  } else {
+    const auto *LC = TheBinary.ObjectFile.getLoadConfig32();
+    if (LC == nullptr
+        or LC->Size <= offsetof(object::coff_load_configuration32, GuardFlags))
+      return;
+    TableVA = LC->GuardCFFunctionTable;
+    Count = LC->GuardCFFunctionCount;
+    GuardFlags = LC->GuardFlags;
+  }
+
+  if (TableVA == 0 or Count == 0)
+    return;
+
+  // Each entry is a 4-byte RVA optionally followed by Stride metadata bytes;
+  // the stride is encoded in the high nibble of GuardFlags.
+  auto SizeMask = static_cast<uint32_t>(
+    COFF::GuardFlags::CF_FUNCTION_TABLE_SIZE_MASK);
+  uint32_t Stride = (GuardFlags & SizeMask) >> 28;
+  uint64_t EntrySize = sizeof(uint32_t) + uint64_t(Stride);
+  uint64_t TotalSize = Count * EntrySize;
+  if (TotalSize > UINT32_MAX) {
+    revng_log(Log, "Guard CF function table is implausibly large, skipping.");
+    return;
+  }
+
+  // GuardCFFunctionTable is an absolute VA; turn it into an RVA to read it.
+  uint64_t ImageBaseRaw = TheBinary.ObjectFile.getImageBase();
+  if (TableVA <= ImageBaseRaw) {
+    revng_log(Log, "Guard CF function table below ImageBase, skipping.");
+    return;
+  }
+  uint32_t TableRVA = TableVA - ImageBaseRaw;
+
+  ArrayRef<uint8_t> Bytes;
+  if (Error E = TheBinary.ObjectFile.getRvaAndSizeAsBytes(TableRVA,
+                                                          TotalSize,
+                                                          Bytes)) {
+    revng_log(Log, "Could not read the Guard CF function table: " << E);
+    consumeError(std::move(E));
+    return;
+  }
+
+  for (uint64_t I = 0; I < Count; ++I) {
+    uint32_t TargetRVA = support::endian::read32le(Bytes.data() + I * EntrySize);
+    registerFunctionEntry(toPC(ImageBase + u64(TargetRVA)));
+  }
+}
+
 void PECOFFImporter::recordImportedFunctions(StringRef LibraryName,
                                              ImportedSymbolRange Range,
                                              uint32_t ImportAddressTableEntry) {
@@ -586,6 +660,9 @@ Error PECOFFImporter::import(const ImporterOptions &Options) {
 
   // Recover function entries from the x64 exception directory (.pdata).
   parseExceptionFunctions();
+
+  // Register Control Flow Guard valid indirect-call targets.
+  parseGuardCFTargets();
 
   // Parse dynamic symbol table.
   parseImportedSymbols();
