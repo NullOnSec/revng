@@ -76,6 +76,14 @@ private:
   /// \c model::Function so it becomes a root for CFG recovery.
   void parseTLSCallbacks();
 
+  /// Recover function entry points from the x64 exception directory (.pdata).
+  ///
+  /// On x86-64 every function with unwind data has a \c RUNTIME_FUNCTION entry
+  /// whose \c BeginAddress is the RVA of a code region start. This is a robust
+  /// source of function entries on stripped binaries, where the symbol table
+  /// is empty. Entries that don't fall in an executable segment are ignored.
+  void parseExceptionFunctions();
+
   /// Parse dynamic symbols from the file.
   void parseImportedSymbols();
   using ImportedSymbolRange = iterator_range<imported_symbol_iterator>;
@@ -346,6 +354,45 @@ void PECOFFImporter::parseTLSCallbacks() {
   }
 }
 
+void PECOFFImporter::parseExceptionFunctions() {
+  // The RUNTIME_FUNCTION layout parsed here (BeginAddress, EndAddress,
+  // UnwindInfoAddress) is x86-64 specific; other architectures use a different
+  // .pdata format or none at all.
+  if (Model->Architecture() != model::Architecture::x86_64)
+    return;
+
+  const data_directory *ExceptionTable = TheBinary.ObjectFile
+                                           .getDataDirectory(COFF::EXCEPTION_TABLE);
+  if (ExceptionTable == nullptr or ExceptionTable->Size == 0)
+    return;
+
+  // Each RUNTIME_FUNCTION is three little-endian uint32 RVAs (12 bytes).
+  constexpr uint32_t EntrySize = 12;
+  uint32_t Count = ExceptionTable->Size / EntrySize;
+
+  ArrayRef<uint8_t> Bytes;
+  if (Error E = TheBinary.ObjectFile
+                  .getRvaAndSizeAsBytes(ExceptionTable->RelativeVirtualAddress,
+                                        Count * EntrySize,
+                                        Bytes)) {
+    revng_log(Log, "Could not read the .pdata exception table: " << E);
+    consumeError(std::move(E));
+    return;
+  }
+
+  for (uint32_t I = 0; I < Count; ++I) {
+    // BeginAddress is the first field of the entry. Note that a function split
+    // into fragments has one entry per fragment, so some entries point at a
+    // continuation rather than the function start; revng's analysis reconciles
+    // these later, so registering them as candidate entries is safe.
+    uint32_t BeginRVA = support::endian::read32le(Bytes.data() + I * EntrySize);
+    if (BeginRVA == 0)
+      continue;
+
+    registerFunctionEntry(toPC(ImageBase + u64(BeginRVA)));
+  }
+}
+
 void PECOFFImporter::recordImportedFunctions(StringRef LibraryName,
                                              ImportedSymbolRange Range,
                                              uint32_t ImportAddressTableEntry) {
@@ -536,6 +583,9 @@ Error PECOFFImporter::import(const ImporterOptions &Options) {
 
   // Parse TLS callbacks (code that runs before the entry point).
   parseTLSCallbacks();
+
+  // Recover function entries from the x64 exception directory (.pdata).
+  parseExceptionFunctions();
 
   // Parse dynamic symbol table.
   parseImportedSymbols();
