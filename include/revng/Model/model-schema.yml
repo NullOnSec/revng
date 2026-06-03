@@ -843,6 +843,20 @@ definitions:
           type: SortedVector
           elementType: LocalIdentifier
 
+      - name: ResolvedIndirectEdges
+        doc: |-
+          Indirect control-flow edges within this function whose targets were
+          recovered by dynamic (execute-to-resolve) analysis.
+
+          These persist a fact the static CFG cannot derive on its own: the
+          concrete destination of an otherwise-unresolved indirect jump or call.
+          The control-flow-graph derivation consumes them to draw real edges for
+          such branches, and re-applies them on every re-derivation. Each entry
+          carries its own provenance so the recovered edge remains inspectable.
+        sequence:
+          type: SortedVector
+          elementType: ResolvedIndirectEdge
+
   - name: DynamicFunction
     type: struct
 
@@ -1039,6 +1053,70 @@ definitions:
 
       - name: AlwaysInline
         doc: The function call must always be inlined in the caller.
+
+  - name: ResolvedIndirectEdge
+    type: struct
+
+    doc: |-
+      A control-flow edge whose target was recovered by dynamic analysis.
+
+      Static lifting cannot determine the destination of an indirect jump or
+      call whose target is computed at run time (e.g., `jmp rax`, a jump table,
+      or an obfuscated/opaque branch). When dynamic execution observes the
+      concrete target, it is recorded here so the CFG can draw the edge as if it
+      had been resolved statically. A single indirect branch may produce several
+      of these (one per observed target) for a multi-way branch.
+
+    key:
+      - Branch
+      - Target
+
+    fields:
+      - name: Branch
+        doc: |-
+          Address of the indirect branch instruction this edge originates from.
+        type: MetaAddress
+
+      - name: Target
+        doc: The resolved destination address of the branch.
+        type: MetaAddress
+
+      - name: Kind
+        doc: Whether the originating branch is an indirect jump or a call.
+        type: ResolvedEdgeKind
+
+      - name: OperandSource
+        doc: |-
+          Provenance: where the resolved target value was read from at the
+          branch (e.g., `rax` or `[rcx+8]`). Empty if not recorded.
+        type: string
+
+      - name: SnapshotID
+        doc: |-
+          Provenance: identifier of the execution snapshot the resolution ran
+          from. Empty if not recorded.
+        type: string
+
+      - name: TraceRef
+        doc: |-
+          Provenance: opaque handle to the full execution trace, which is held
+          outside the model by the dynamic analysis. Empty if not recorded.
+        type: string
+
+  - name: ResolvedEdgeKind
+    type: enum
+
+    doc: The kind of indirect branch a `ResolvedIndirectEdge` originates from.
+
+    members:
+      - name: IndirectBranch
+        doc: An indirect jump (e.g., `jmp rax` or `jmp [mem]`).
+
+      - name: IndirectCall
+        doc: An indirect call (e.g., `call rax` or `call [mem]`).
+
+      - name: LongJmp
+        doc: A `longjmp`-style non-local transfer.
 
   - name: StatementComment
     type: struct
