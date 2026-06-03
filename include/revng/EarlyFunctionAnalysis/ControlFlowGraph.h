@@ -39,6 +39,18 @@ public:
 
 public:
   void simplify(const model::Binary &Binary);
+
+  /// \brief Replace unresolved indirect successors with the targets recovered
+  ///        by dynamic analysis and recorded in the model.
+  ///
+  /// For the owning function's `model::Function::ResolvedIndirectEdges`, this
+  /// rewrites the indirect (invalid-destination) jump/call successors of the
+  /// relevant block into concrete edges: a local `DirectBranch` when the target
+  /// is a basic block of this function, or a tail `CallEdge` when the target is
+  /// a known function entry. Targets that cannot yet be represented safely are
+  /// left untouched. Idempotent and re-derivation-stable: it re-applies on every
+  /// CFG rebuild.
+  void applyResolvedIndirectEdges(const model::Binary &Binary);
 };
 
 #include "revng/EarlyFunctionAnalysis/Generated/Late/ControlFlowGraph.h"

@@ -138,7 +138,113 @@ void ControlFlowGraph::serialize(GeneratedCodeBasicInfo &GCBI) const {
   Term->setMetadata(ControlFlowGraphMDName, Node);
 }
 
+/// \brief Is \p Edge an unresolved indirect transfer we may replace with a
+///        dynamically-resolved one?
+///
+/// Only indirect jumps (`LongJmp` with invalid destination) and genuinely
+/// indirect calls (a `CallEdge` of type `FunctionCall` with no destination and
+/// no dynamic-symbol name) qualify. Returns, broken returns, killers and
+/// unreachables also carry invalid destinations but must be preserved.
+static bool isReplaceableIndirectEdge(const efa::FunctionEdgeBase &Edge) {
+  if (Edge.Destination().isValid())
+    return false;
+  if (Edge.Type() == efa::FunctionEdgeType::LongJmp)
+    return true;
+  if (const auto *Call = llvm::dyn_cast<efa::CallEdge>(&Edge))
+    return Edge.Type() == efa::FunctionEdgeType::FunctionCall
+           and Call->DynamicFunction().empty();
+  return false;
+}
+
+void ControlFlowGraph::applyResolvedIndirectEdges(const model::Binary &Binary) {
+  using EdgeType = UpcastablePointer<efa::FunctionEdgeBase>;
+
+  // Nothing to do if the owning function carries no resolved edges.
+  if (not Binary.Functions().contains(Entry()))
+    return;
+  const model::Function &Function = Binary.Functions().at(Entry());
+  if (Function.ResolvedIndirectEdges().empty())
+    return;
+
+  for (efa::BasicBlock &Block : Blocks()) {
+    const MetaAddress BlockStart = Block.ID().start();
+
+    // Build the concrete edges for every target recorded against this block's
+    // indirect terminator (keyed on the block's start address: a block has at
+    // most one indirect terminator, so this identifies the branch).
+    std::vector<EdgeType> Injectable;
+    bool SawTarget = false;
+    bool AllRepresentable = true;
+    for (const model::ResolvedIndirectEdge &RIE :
+         Function.ResolvedIndirectEdges()) {
+      if (RIE.Branch() != BlockStart)
+        continue;
+      SawTarget = true;
+
+      const BasicBlockID TargetBlock(RIE.Target());
+      if (RIE.Kind() == model::ResolvedEdgeKind::IndirectCall
+          and Binary.Functions().contains(RIE.Target())) {
+        // Resolved indirect call to a known function: a (tail) call edge.
+        auto Edge = EdgeType::make<efa::CallEdge>(TargetBlock,
+                                                  efa::FunctionEdgeType::
+                                                    FunctionCall);
+        Injectable.push_back(std::move(Edge));
+      } else if (Blocks().contains(TargetBlock)) {
+        // Target is a basic block of this function: a local direct branch.
+        auto Edge = EdgeType::make<efa::FunctionEdge>(TargetBlock,
+                                                      efa::FunctionEdgeType::
+                                                        DirectBranch);
+        Injectable.push_back(std::move(Edge));
+      } else if (Binary.Functions().contains(RIE.Target())) {
+        // Target is another function entry: model the transfer as a tail call.
+        auto Edge = EdgeType::make<efa::CallEdge>(TargetBlock,
+                                                  efa::FunctionEdgeType::
+                                                    FunctionCall);
+        cast<efa::CallEdge>(Edge.get())->IsTailCall() = true;
+        Injectable.push_back(std::move(Edge));
+      } else {
+        // Cannot yet represent this target safely (no local block, no known
+        // function). Leave the branch indirect rather than corrupt the CFG.
+        AllRepresentable = false;
+      }
+    }
+
+    // Only rewrite when every recorded target for this block can be represented;
+    // a partial rewrite would silently drop the rest.
+    if (not SawTarget or not AllRepresentable)
+      continue;
+
+    // Only act on a block that still ends in an indirect transfer we can
+    // replace. If re-lifting changed the block so it no longer has one (e.g.
+    // the target became statically known, or the block was split), the recorded
+    // edge is stale: skip it rather than fabricate a spurious successor.
+    bool HasReplaceable = false;
+    for (const EdgeType &Successor : Block.Successors())
+      if (isReplaceableIndirectEdge(*Successor))
+        HasReplaceable = true;
+    if (not HasReplaceable)
+      continue;
+
+    // Drop the replaceable indirect successor(s) and keep everything else,
+    // then add the resolved edges.
+    SortedVector<EdgeType> Rewritten;
+    {
+      auto Inserter = Rewritten.batch_insert();
+      for (EdgeType &Successor : Block.Successors())
+        if (not isReplaceableIndirectEdge(*Successor))
+          Inserter.insert(std::move(Successor));
+      for (EdgeType &Edge : Injectable)
+        Inserter.insert(std::move(Edge));
+    }
+    Block.Successors() = std::move(Rewritten);
+  }
+}
+
 void ControlFlowGraph::simplify(const model::Binary &Binary) {
+  // Fold in any control-flow edges recovered by dynamic analysis before the
+  // structural simplification, so merge/predecessor reasoning sees them.
+  applyResolvedIndirectEdges(Binary);
+
   // If A does not end with a call and A.end == B.start and A is the only
   // predecessor of B and B is the only successor of A, merge
 
