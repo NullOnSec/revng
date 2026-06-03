@@ -1058,18 +1058,18 @@ definitions:
     type: struct
 
     doc: |-
-      A control-flow edge whose target was recovered by dynamic analysis.
+      The control-flow target(s) of an indirect branch, recovered by dynamic
+      analysis.
 
       Static lifting cannot determine the destination of an indirect jump or
       call whose target is computed at run time (e.g., `jmp rax`, a jump table,
       or an obfuscated/opaque branch). When dynamic execution observes the
-      concrete target, it is recorded here so the CFG can draw the edge as if it
-      had been resolved statically. A single indirect branch may produce several
-      of these (one per observed target) for a multi-way branch.
+      concrete target(s), they are recorded here so the CFG can draw the
+      edge(s) as if they had been resolved statically. Keyed on the branch, with
+      one or more `Targets` (more than one for a multi-way branch).
 
     key:
       - Branch
-      - Target
 
     fields:
       - name: Branch
@@ -1077,9 +1077,13 @@ definitions:
           Address of the indirect branch instruction this edge originates from.
         type: MetaAddress
 
-      - name: Target
-        doc: The resolved destination address of the branch.
-        type: MetaAddress
+      - name: Targets
+        doc: |-
+          The resolved destination address(es) of the branch; more than one for
+          a multi-way branch (e.g., a jump table).
+        sequence:
+          type: SortedVector
+          elementType: MetaAddress
 
       - name: Kind
         doc: Whether the originating branch is an indirect jump or a call.

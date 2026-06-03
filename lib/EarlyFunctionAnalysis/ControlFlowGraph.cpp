@@ -169,21 +169,22 @@ void ControlFlowGraph::applyResolvedIndirectEdges(const model::Binary &Binary) {
   for (efa::BasicBlock &Block : Blocks()) {
     const MetaAddress BlockStart = Block.ID().start();
 
-    // Build the concrete edges for every target recorded against this block's
-    // indirect terminator (keyed on the block's start address: a block has at
-    // most one indirect terminator, so this identifies the branch).
-    std::vector<EdgeType> Injectable;
-    bool SawTarget = false;
-    bool AllRepresentable = true;
-    for (const model::ResolvedIndirectEdge &RIE :
-         Function.ResolvedIndirectEdges()) {
-      if (RIE.Branch() != BlockStart)
-        continue;
-      SawTarget = true;
+    // A block has at most one indirect terminator, so the block's start address
+    // identifies the branch. Look up the resolved edge recorded for it.
+    if (not Function.ResolvedIndirectEdges().contains(BlockStart))
+      continue;
+    const model::ResolvedIndirectEdge &RIE =
+      Function.ResolvedIndirectEdges().at(BlockStart);
+    if (RIE.Targets().empty())
+      continue;
 
-      const BasicBlockID TargetBlock(RIE.Target());
+    // Build a concrete edge for each recorded target.
+    std::vector<EdgeType> Injectable;
+    bool AllRepresentable = true;
+    for (const MetaAddress &Target : RIE.Targets()) {
+      const BasicBlockID TargetBlock(Target);
       if (RIE.Kind() == model::ResolvedEdgeKind::IndirectCall
-          and Binary.Functions().contains(RIE.Target())) {
+          and Binary.Functions().contains(Target)) {
         // Resolved indirect call to a known function: a (tail) call edge.
         auto Edge = EdgeType::make<efa::CallEdge>(TargetBlock,
                                                   efa::FunctionEdgeType::
@@ -195,7 +196,7 @@ void ControlFlowGraph::applyResolvedIndirectEdges(const model::Binary &Binary) {
                                                       efa::FunctionEdgeType::
                                                         DirectBranch);
         Injectable.push_back(std::move(Edge));
-      } else if (Binary.Functions().contains(RIE.Target())) {
+      } else if (Binary.Functions().contains(Target)) {
         // Target is another function entry: model the transfer as a tail call.
         auto Edge = EdgeType::make<efa::CallEdge>(TargetBlock,
                                                   efa::FunctionEdgeType::
@@ -209,9 +210,9 @@ void ControlFlowGraph::applyResolvedIndirectEdges(const model::Binary &Binary) {
       }
     }
 
-    // Only rewrite when every recorded target for this block can be represented;
-    // a partial rewrite would silently drop the rest.
-    if (not SawTarget or not AllRepresentable)
+    // Only rewrite when every recorded target can be represented; a partial
+    // rewrite would silently drop the rest.
+    if (not AllRepresentable)
       continue;
 
     // Only act on a block that still ends in an indirect transfer we can
