@@ -236,8 +236,21 @@ void PECOFFImporter::parseSymbols() {
       continue;
     }
 
+    // A COFF symbol's Value is an offset *within its section*, not an RVA, so
+    // the section's VirtualAddress must be added to obtain the image-relative
+    // address (e.g. .text typically starts at RVA 0x1000). Omitting it shifts
+    // every function name to the wrong address.
+    Expected<const object::coff_section *>
+      MaybeSection = TheBinary.ObjectFile.getSection(Symbol.getSectionNumber());
+    if (auto Error = MaybeSection.takeError()) {
+      revng_log(Log, "Found a function symbol without a valid section.");
+      consumeError(std::move(Error));
+      continue;
+    }
+
     // Relocate the symbol.
-    MetaAddress Address = toPC(ImageBase + Symbol.getValue());
+    MetaAddress Address = toPC(ImageBase + u64((*MaybeSection)->VirtualAddress)
+                              + Symbol.getValue());
     if (Model->Functions().contains(Address))
       continue;
 
