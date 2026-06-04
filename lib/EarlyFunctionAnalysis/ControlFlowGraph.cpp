@@ -242,10 +242,6 @@ void ControlFlowGraph::applyResolvedIndirectEdges(const model::Binary &Binary) {
 }
 
 void ControlFlowGraph::simplify(const model::Binary &Binary) {
-  // Fold in any control-flow edges recovered by dynamic analysis before the
-  // structural simplification, so merge/predecessor reasoning sees them.
-  applyResolvedIndirectEdges(Binary);
-
   // If A does not end with a call and A.end == B.start and A is the only
   // predecessor of B and B is the only successor of A, merge
 
@@ -310,6 +306,18 @@ void ControlFlowGraph::simplify(const model::Binary &Binary) {
     // Drop Block
     Blocks().erase(BlockAddress);
   }
+
+  // Fold in control-flow edges recovered by dynamic analysis. This runs AFTER
+  // the fallthrough merge above (not before) on purpose: a resolved edge is
+  // keyed by its basic block's start address as seen in the *simplified* CFG
+  // (that is the address the engine's gap scanner reads back from emit-cfg).
+  // Before the merge, the block that actually ends in the indirect branch can
+  // still be a later fragment of a fallthrough chain (e.g. 0x..be0 -> 0x..bf0
+  // where the `call` lives in 0x..bf0); the merge collapses that chain into one
+  // block keyed at the chain's start, which is what the resolved edge names.
+  // Applying earlier would look up the pre-merge fragment, find no replaceable
+  // indirect terminator there, and silently skip the rewrite.
+  applyResolvedIndirectEdges(Binary);
 }
 
 bool ControlFlowGraph::verify(const model::Binary &Binary) const {
